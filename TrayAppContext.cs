@@ -137,20 +137,52 @@ internal sealed class TrayAppContext : ApplicationContext
         return $"{head},{led}\n{idle}";
     }
 
-    /// <summary>16×16 手柄轮廓小图标,代码绘制,不引美术资源。句柄随进程生命周期常驻。</summary>
+    /// <summary>
+    /// 手柄图标:优先用系统图标字体的标准手柄字形(U+E7FC,Win11 Segoe Fluent Icons /
+    /// Win10 Segoe MDL2 Assets)按状态着色渲染,与系统图标同一设计语言;
+    /// 字体缺失时退回简易手绘形状。句柄随进程生命周期常驻。
+    /// </summary>
     static Icon CreateGamepadIcon(Color color)
     {
-        using var bitmap = new Bitmap(16, 16);
+        using var bitmap = new Bitmap(32, 32);
         using (var g = Graphics.FromImage(bitmap))
         {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            using var body = new SolidBrush(color);
-            g.FillEllipse(body, 0, 3, 9, 10);   // 左握把
-            g.FillEllipse(body, 7, 3, 9, 10);   // 右握把
-            g.FillRectangle(body, 4, 4, 8, 8);  // 中间
-            using var home = new SolidBrush(Color.White);
-            g.FillEllipse(home, 6, 6, 4, 4);    // HOME 键
+            using var brush = new SolidBrush(color);
+            using var font = CreateGlyphFont();
+            if (font is not null)
+            {
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                using var format = new StringFormat
+                {
+                    Alignment = StringAlignment.Center,
+                    LineAlignment = StringAlignment.Center,
+                };
+                // U+E7FC = Segoe Fluent/MDL2 的 "Game" 手柄字形
+                g.DrawString("", font, brush, new RectangleF(0, 0, 32, 32), format);
+            }
+            else
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.FillEllipse(brush, 0, 7, 18, 19);   // 左握把
+                g.FillEllipse(brush, 14, 7, 18, 19);  // 右握把
+                g.FillRectangle(brush, 9, 9, 14, 14); // 中间
+                using var home = new SolidBrush(Color.White);
+                g.FillEllipse(home, 13, 13, 7, 7);    // HOME 键
+            }
         }
         return Icon.FromHandle(bitmap.GetHicon());
+    }
+
+    /// <summary>按可用性返回图标字体;GDI+ 对缺失字体会静默回退,须校验解析结果。</summary>
+    static Font? CreateGlyphFont()
+    {
+        foreach (var name in new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" })
+        {
+            var font = new Font(name, 30, FontStyle.Regular, GraphicsUnit.Pixel);
+            if (string.Equals(font.Name, name, StringComparison.OrdinalIgnoreCase))
+                return font;
+            font.Dispose();
+        }
+        return null;
     }
 }
