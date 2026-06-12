@@ -26,8 +26,9 @@ internal sealed class DeviceMonitor
     volatile bool _disconnectRequested;
     volatile bool _resendLedRequested;
 
-    // 关灯未获 ACK 时的下次自动重试时间
+    // 关灯命令的重发调度:未获 ACK 时一直重发;连接后的稳定窗口内即使已获 ACK 也周期性重发
     DateTime _nextLedRetryUtc = DateTime.MinValue;
+    DateTime _settleUntilUtc;
 
     public string DevicePath => _device.DevicePath;
 
@@ -93,6 +94,7 @@ internal sealed class DeviceMonitor
         }
         var buffer = new byte[bufferSize];
         LastActivityUtc = DateTime.UtcNow;
+        _settleUntilUtc = DateTime.UtcNow.AddSeconds(30);
 
         Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 空闲监控已启动(阈值 {_idleTimeout.TotalMinutes:0} 分钟): {_device.DevicePath}");
 
@@ -123,11 +125,14 @@ internal sealed class DeviceMonitor
                 Program.SendSubcommand(stream, _device, Program.SubcmdSetHciState, 0x00);
             }
 
-            // 未确认关灯则持续重试:按 A 键唤醒重连等场景下,手柄就绪明显晚于连接建立,
-            // 连接时的首轮发送(含 5 次 ACK 重试)可能全部被丢弃,只发一轮会让灯一直亮着
-            if (!LedAcked && DateTime.UtcNow >= _nextLedRetryUtc)
+            // 关灯命令重发,每 3 秒一次,两种触发条件:
+            // - 未获 ACK:一直重试(按 A 键唤醒等场景手柄就绪晚,首轮发送被丢弃)
+            // - 已获 ACK 但仍在连接后 30 秒稳定窗口内:实测手柄可能在应答之后的连接
+            //   收尾阶段自行重新点亮灯环,把我们的设置覆盖掉,需要周期性压回去
+            if ((!LedAcked || DateTime.UtcNow < _settleUntilUtc) && DateTime.UtcNow >= _nextLedRetryUtc)
             {
-                if (Program.SendSubcommandWithAck(stream, _device, Program.SubcmdHomeLight, attempts: 1))
+                bool acked = Program.SendSubcommandWithAck(stream, _device, Program.SubcmdHomeLight, attempts: 1);
+                if (acked && !LedAcked)
                 {
                     LedAcked = true;
                     Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 重试后手柄已确认关闭 HOME 灯环: {_device.DevicePath}");
