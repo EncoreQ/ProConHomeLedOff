@@ -194,9 +194,15 @@ internal static class Program
                 continue;
             try
             {
-                SendSubcommand(stream, device, SubcmdHomeLight);
-                Console.WriteLine($"已关闭 HOME 灯环: {device.DevicePath}");
-                anyOk = true;
+                if (SendSubcommandWithAck(stream, device, SubcmdHomeLight))
+                {
+                    Console.WriteLine($"已关闭 HOME 灯环(手柄已确认): {device.DevicePath}");
+                    anyOk = true;
+                }
+                else
+                {
+                    Console.Error.WriteLine($"HOME 灯环命令未收到手柄确认,可能未生效: {device.DevicePath}");
+                }
             }
             catch (Exception ex)
             {
@@ -256,6 +262,55 @@ internal static class Program
         packet[10] = subcommandId;
         subcommandArgs.CopyTo(packet, 11);
         stream.Write(packet);
+    }
+
+    /// <summary>
+    /// 发送子命令并等待手柄应答,未确认则重发(最多 5 轮)。
+    /// 应答格式:输入报告 0x21,byte[13] bit7 = ACK,byte[14] = 被应答的子命令 ID。
+    /// 蓝牙连接刚建立的头一两秒手柄会丢弃到达的子命令,写入成功不等于已生效,
+    /// 必须靠应答确认——这正是连接时关灯偶发失效的原因。
+    /// </summary>
+    internal static bool SendSubcommandWithAck(HidStream stream, HidDevice device, byte subcommandId, params byte[] subcommandArgs)
+    {
+        int inputLength;
+        try
+        {
+            inputLength = Math.Max(device.GetMaxInputReportLength(), 64);
+        }
+        catch
+        {
+            inputLength = 64;
+        }
+        var buffer = new byte[inputLength];
+
+        int originalTimeout = stream.ReadTimeout;
+        stream.ReadTimeout = 250;
+        try
+        {
+            for (int attempt = 1; attempt <= 5; attempt++)
+            {
+                SendSubcommand(stream, device, subcommandId, subcommandArgs);
+                long deadline = Environment.TickCount64 + 1000;
+                while (Environment.TickCount64 < deadline)
+                {
+                    try
+                    {
+                        int count = stream.Read(buffer);
+                        if (count >= 15 && buffer[0] == 0x21 && buffer[14] == subcommandId && (buffer[13] & 0x80) != 0)
+                            return true;
+                    }
+                    catch (TimeoutException)
+                    {
+                        // 本轮窗口内继续等
+                    }
+                }
+            }
+        }
+        finally
+        {
+            stream.ReadTimeout = originalTimeout;
+        }
+        return false;
     }
 
     static int InstallStartup()

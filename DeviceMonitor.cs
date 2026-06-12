@@ -44,8 +44,11 @@ internal sealed class DeviceMonitor
             if (stream is null)
                 return; // 打开失败,注销自己,由兜底重扫稍后重试
 
-            Program.SendSubcommand(stream, _device, Program.SubcmdHomeLight); // 参数全 0 = 熄灭
-            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 已关闭 HOME 灯环: {_device.DevicePath}");
+            Thread.Sleep(500); // 蓝牙刚建立连接时手柄会丢弃早到的子命令,稍等再进入确认式发送
+            bool acked = Program.SendSubcommandWithAck(stream, _device, Program.SubcmdHomeLight); // 参数全 0 = 熄灭
+            Console.WriteLine(acked
+                ? $"[{DateTime.Now:HH:mm:ss}] 已关闭 HOME 灯环(手柄已确认): {_device.DevicePath}"
+                : $"[{DateTime.Now:HH:mm:ss}] HOME 灯环命令未收到手柄确认,可能未生效: {_device.DevicePath}");
 
             if (_idleTimeout <= TimeSpan.Zero)
             {
