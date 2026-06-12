@@ -5,29 +5,39 @@ using Microsoft.Win32;
 namespace ProConHomeLedOff;
 
 /// <summary>
-/// 关闭 Nintendo Switch Pro 手柄 HOME 键灯环的常驻小工具。
+/// Nintendo Switch Pro 手柄辅助小工具:
 ///
-/// 原理:Switch 主机连接手柄后会发送 HID 子命令 0x38(HOME Light)配置灯环,
-/// Windows 不发这条命令,所以蓝牙直连时灯环常亮。本工具监听 HID 设备列表变化,
-/// 每当 Pro 手柄出现就补发一条"亮度 0"的 0x38 子命令把灯环熄灭。
-/// 该设置只在手柄本次连接期间有效,断开重连会复位,因此默认以 watch 模式常驻。
+/// 1. 关闭 HOME 键灯环 — Switch 主机连接手柄后会发送 HID 子命令 0x38(HOME Light)
+///    配置灯环,Windows 不发这条命令,所以蓝牙直连时灯环常亮。本工具监听 HID 设备
+///    列表变化,每当 Pro 手柄出现就补发一条"亮度 0"的 0x38 子命令把灯环熄灭。
+/// 2. 空闲自动断开 — 持续读取输入报告,超过空闲阈值(默认 30 分钟)未检测到按键/
+///    摇杆变化时,发送子命令 0x06(Set HCI state,参数 0x00)让手柄断开蓝牙并休眠,
+///    与 Switch 主机"断开手柄"菜单用的是同一机制。
+///
+/// 灯环设置只在手柄本次连接期间有效,断开重连会复位,因此默认以 watch 模式常驻。
 /// </summary>
 internal static class Program
 {
-    const int VendorIdNintendo = 0x057E;
-    const int ProductIdProCon = 0x2009;
+    internal const int VendorIdNintendo = 0x057E;
+    internal const int ProductIdProCon = 0x2009;
+
+    /// <summary>子命令:HOME 键灯环设置(参数全 0 = 熄灭)</summary>
+    internal const byte SubcmdHomeLight = 0x38;
+    /// <summary>子命令:Set HCI state(参数 0x00 = 断开蓝牙并休眠)</summary>
+    internal const byte SubcmdSetHciState = 0x06;
 
     const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string RunValueName = "ProConHomeLedOff";
 
     // 子命令包要求 0x0~0xF 循环的 packet counter,全局递增即可
-    static byte _packetCounter;
+    static int _packetCounter;
 
-    // 本次连接已处理过的设备路径;设备消失后移除,重连时重新触发
-    static readonly HashSet<string> _handled = new(StringComparer.OrdinalIgnoreCase);
+    // 每个在场设备一个监控器,设备消失后移除,重连时重新创建
+    static readonly Dictionary<string, DeviceMonitor> _monitors = new(StringComparer.OrdinalIgnoreCase);
     static readonly object _gate = new();
-
     static int _rescanQueued;
+
+    static TimeSpan _idleTimeout = TimeSpan.FromMinutes(30);
 
     [DllImport("kernel32.dll")]
     static extern bool AttachConsole(int processId);
@@ -36,40 +46,55 @@ internal static class Program
     {
         AttachConsole(-1); // 从终端启动时把 stdout 接回父控制台;开机自启时静默失败,无副作用
 
-        switch (args.FirstOrDefault()?.ToLowerInvariant())
+        string mode = "--watch";
+        for (int i = 0; i < args.Length; i++)
         {
-            case "--once":
-                return RescanOnce() ? 0 : 1;
+            switch (args[i].ToLowerInvariant())
+            {
+                case "--once" or "--watch" or "--install-startup" or "--uninstall-startup":
+                    mode = args[i].ToLowerInvariant();
+                    break;
 
-            case "--install-startup":
-                return InstallStartup();
+                case "--idle-minutes":
+                    if (i + 1 >= args.Length || !int.TryParse(args[++i], out int minutes) || minutes < 0)
+                    {
+                        Console.Error.WriteLine("--idle-minutes 需要一个非负整数(0 = 禁用自动断开)。");
+                        return 2;
+                    }
+                    _idleTimeout = TimeSpan.FromMinutes(minutes);
+                    break;
 
-            case "--uninstall-startup":
-                return UninstallStartup();
+                case "--help" or "-h" or "/?":
+                    PrintUsage();
+                    return 0;
 
-            case "--help" or "-h" or "/?":
-                PrintUsage();
-                return 0;
-
-            case null or "--watch":
-                return Watch();
-
-            default:
-                Console.Error.WriteLine($"未知参数: {args[0]}");
-                PrintUsage();
-                return 2;
+                default:
+                    Console.Error.WriteLine($"未知参数: {args[i]}");
+                    PrintUsage();
+                    return 2;
+            }
         }
+
+        return mode switch
+        {
+            "--once" => TurnOffAllOnce() ? 0 : 1,
+            "--install-startup" => InstallStartup(),
+            "--uninstall-startup" => UninstallStartup(),
+            _ => Watch(),
+        };
     }
 
     static void PrintUsage()
     {
         Console.WriteLine("""
-            ProConHomeLedOff — 自动关闭 Switch Pro 手柄 HOME 键灯环
+            ProConHomeLedOff — 自动关闭 Switch Pro 手柄 HOME 键灯环 + 空闲自动断开
 
             用法:
-              ProConHomeLedOff                  常驻监听,手柄每次连接自动关灯(默认)
-              ProConHomeLedOff --once           对当前已连接的手柄关一次灯后退出
-              ProConHomeLedOff --install-startup    注册当前用户开机自启(HKCU Run)
+              ProConHomeLedOff [--idle-minutes N]   常驻监听(默认):手柄连接后自动关灯,
+                                                    无操作 N 分钟后自动断开(默认 30,0 = 禁用)
+              ProConHomeLedOff --once               对当前已连接的手柄关一次灯后退出
+              ProConHomeLedOff --install-startup [--idle-minutes N]
+                                                    注册当前用户开机自启(HKCU Run)
               ProConHomeLedOff --uninstall-startup  取消开机自启
             """);
     }
@@ -84,25 +109,16 @@ internal static class Program
             return 1;
         }
 
-        Console.WriteLine("监听中:Pro 手柄连接后将自动关闭 HOME 灯环。按 Ctrl+C 或结束进程退出。");
+        Console.WriteLine(_idleTimeout > TimeSpan.Zero
+            ? $"监听中:手柄连接后自动关闭 HOME 灯环,无操作 {_idleTimeout.TotalMinutes:0} 分钟后自动断开。"
+            : "监听中:手柄连接后自动关闭 HOME 灯环(空闲自动断开已禁用)。");
+
         Rescan();
         DeviceList.Local.Changed += (_, _) => QueueRescan();
+        // 兜底轮询:系统休眠恢复、监控器异常退出等场景下 Changed 事件可能缺失
+        using var fallbackTimer = new Timer(_ => Rescan(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
         new ManualResetEvent(false).WaitOne(); // 常驻
         return 0;
-    }
-
-    static bool RescanOnce()
-    {
-        var devices = FindProControllers();
-        if (devices.Count == 0)
-        {
-            Console.Error.WriteLine("未找到已连接的 Pro 手柄(VID 057E / PID 2009)。");
-            return false;
-        }
-        bool anyOk = false;
-        foreach (var device in devices)
-            anyOk |= TryTurnOffHomeLed(device);
-        return anyOk;
     }
 
     /// <summary>设备列表变化时延迟合并重扫:连接瞬间事件会连发多次,且接口就绪需要一点时间。</summary>
@@ -123,7 +139,7 @@ internal static class Program
         List<HidDevice> devices;
         try
         {
-            devices = FindProControllers();
+            devices = DeviceList.Local.GetHidDevices(VendorIdNintendo, ProductIdProCon).ToList();
         }
         catch (Exception ex)
         {
@@ -131,36 +147,94 @@ internal static class Program
             return;
         }
 
-        List<HidDevice> pending = new();
+        var toStart = new List<DeviceMonitor>();
         lock (_gate)
         {
-            // 已断开的设备从 handled 集合移除,这样重连会再次触发
+            // 已断开的设备从监控表移除,重连时重新触发
             var present = devices.Select(d => d.DevicePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            _handled.RemoveWhere(path => !present.Contains(path));
+            foreach (var gone in _monitors.Keys.Where(p => !present.Contains(p)).ToList())
+                _monitors.Remove(gone);
 
             foreach (var device in devices)
-                if (!_handled.Contains(device.DevicePath))
-                    pending.Add(device);
-        }
-
-        foreach (var device in pending)
-        {
-            if (TryTurnOffHomeLed(device))
             {
-                lock (_gate)
-                    _handled.Add(device.DevicePath);
+                if (_monitors.ContainsKey(device.DevicePath))
+                    continue;
+                var monitor = new DeviceMonitor(device, _idleTimeout, RemoveMonitor);
+                _monitors[device.DevicePath] = monitor;
+                toStart.Add(monitor);
             }
+        }
+        foreach (var monitor in toStart)
+            monitor.Start();
+    }
+
+    static void RemoveMonitor(DeviceMonitor monitor)
+    {
+        lock (_gate)
+        {
+            if (_monitors.TryGetValue(monitor.DevicePath, out var current) && ReferenceEquals(current, monitor))
+                _monitors.Remove(monitor.DevicePath);
         }
     }
 
-    static List<HidDevice> FindProControllers() =>
-        DeviceList.Local.GetHidDevices(VendorIdNintendo, ProductIdProCon).ToList();
+    static bool TurnOffAllOnce()
+    {
+        var devices = DeviceList.Local.GetHidDevices(VendorIdNintendo, ProductIdProCon).ToList();
+        if (devices.Count == 0)
+        {
+            Console.Error.WriteLine("未找到已连接的 Pro 手柄(VID 057E / PID 2009)。");
+            return false;
+        }
+
+        bool anyOk = false;
+        foreach (var device in devices)
+        {
+            using var stream = OpenWithRetry(device);
+            if (stream is null)
+                continue;
+            try
+            {
+                SendSubcommand(stream, device, SubcmdHomeLight);
+                Console.WriteLine($"已关闭 HOME 灯环: {device.DevicePath}");
+                anyOk = true;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"发送失败: {ex.Message}");
+            }
+        }
+        return anyOk;
+    }
+
+    /// <summary>打开设备,带重试:刚连接时 HID 接口可能尚未就绪。</summary>
+    internal static HidStream? OpenWithRetry(HidDevice device, int attempts = 6)
+    {
+        for (int attempt = 1; attempt <= attempts; attempt++)
+        {
+            try
+            {
+                return device.Open();
+            }
+            catch (Exception ex)
+            {
+                if (attempt == attempts)
+                {
+                    Console.Error.WriteLine(
+                        $"打开设备失败({ex.Message})。" +
+                        "若 BetterJoy/HidHide 等独占了手柄,请改用其自带设置。");
+                    return null;
+                }
+                Thread.Sleep(500);
+            }
+        }
+        return null;
+    }
 
     /// <summary>
-    /// 发送子命令 0x38(HOME Light),参数全 0 = 基础亮度 0、无呼吸循环,即熄灭。
-    /// 包格式:0x01 报告 ID + packet counter + 8 字节中立 rumble 数据 + 子命令 ID + 参数。
+    /// 发送子命令。包格式:0x01 输出报告 ID + packet counter + 8 字节中立 rumble 数据
+    /// + 子命令 ID + 参数,补零到设备输出报告长度。
     /// </summary>
-    static bool TryTurnOffHomeLed(HidDevice device)
+    internal static void SendSubcommand(HidStream stream, HidDevice device, byte subcommandId, params byte[] subcommandArgs)
     {
         int reportLength;
         try
@@ -175,36 +249,13 @@ internal static class Program
             reportLength = 49; // 蓝牙下部分协议栈拿不到长度,Pro 手柄蓝牙输出报告为 49 字节
 
         var packet = new byte[reportLength];
-        packet[0] = 0x01;                                  // 输出报告 ID:rumble + 子命令
-        packet[1] = (byte)(_packetCounter++ & 0x0F);
+        packet[0] = 0x01;
+        packet[1] = (byte)(Interlocked.Increment(ref _packetCounter) & 0x0F);
         byte[] neutralRumble = { 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40 };
         neutralRumble.CopyTo(packet, 2);
-        packet[10] = 0x38;                                 // 子命令:HOME 键灯环设置
-        // packet[11..] 保持 0:0 个 mini cycle、基础亮度 0 → 灯环熄灭
-
-        // 刚连接时 HID 接口可能尚未就绪,重试几次
-        for (int attempt = 1; attempt <= 6; attempt++)
-        {
-            try
-            {
-                using var stream = device.Open();
-                stream.Write(packet);
-                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 已发送 HOME 灯环关闭命令: {device.DevicePath}");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                if (attempt == 6)
-                {
-                    Console.Error.WriteLine(
-                        $"[{DateTime.Now:HH:mm:ss}] 发送失败({ex.Message})。" +
-                        "若 BetterJoy/HidHide 等独占了手柄,请改用其自带的 HomeLEDOn 设置。");
-                    return false;
-                }
-                Thread.Sleep(500);
-            }
-        }
-        return false;
+        packet[10] = subcommandId;
+        subcommandArgs.CopyTo(packet, 11);
+        stream.Write(packet);
     }
 
     static int InstallStartup()
@@ -216,8 +267,8 @@ internal static class Program
             return 1;
         }
         using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath);
-        key.SetValue(RunValueName, $"\"{exePath}\"");
-        Console.WriteLine($"已注册开机自启: {exePath}");
+        key.SetValue(RunValueName, $"\"{exePath}\" --idle-minutes {(int)_idleTimeout.TotalMinutes}");
+        Console.WriteLine($"已注册开机自启: {exePath}(空闲断开阈值 {(int)_idleTimeout.TotalMinutes} 分钟)");
         Console.WriteLine("注意:注册的是当前 exe 的路径,移动文件后需重新执行 --install-startup。");
         return 0;
     }
