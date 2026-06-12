@@ -26,6 +26,9 @@ internal sealed class DeviceMonitor
     volatile bool _disconnectRequested;
     volatile bool _resendLedRequested;
 
+    // 关灯未获 ACK 时的下次自动重试时间
+    DateTime _nextLedRetryUtc = DateTime.MinValue;
+
     public string DevicePath => _device.DevicePath;
 
     /// <summary>灯环关闭命令是否已收到手柄 ACK(托盘状态显示用)</summary>
@@ -118,6 +121,18 @@ internal sealed class DeviceMonitor
                 _disconnectRequested = false;
                 Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 按托盘请求断开手柄: {_device.DevicePath}");
                 Program.SendSubcommand(stream, _device, Program.SubcmdSetHciState, 0x00);
+            }
+
+            // 未确认关灯则持续重试:按 A 键唤醒重连等场景下,手柄就绪明显晚于连接建立,
+            // 连接时的首轮发送(含 5 次 ACK 重试)可能全部被丢弃,只发一轮会让灯一直亮着
+            if (!LedAcked && DateTime.UtcNow >= _nextLedRetryUtc)
+            {
+                if (Program.SendSubcommandWithAck(stream, _device, Program.SubcmdHomeLight, attempts: 1))
+                {
+                    LedAcked = true;
+                    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 重试后手柄已确认关闭 HOME 灯环: {_device.DevicePath}");
+                }
+                _nextLedRetryUtc = DateTime.UtcNow.AddSeconds(3);
             }
 
             if (Program.IdleDisconnectPaused)

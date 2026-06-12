@@ -282,12 +282,12 @@ internal static class Program
     }
 
     /// <summary>
-    /// 发送子命令并等待手柄应答,未确认则重发(最多 5 轮)。
+    /// 发送子命令并等待手柄应答,未确认则重发(默认最多 5 轮)。
     /// 应答格式:输入报告 0x21,byte[13] bit7 = ACK,byte[14] = 被应答的子命令 ID。
-    /// 蓝牙连接刚建立的头一两秒手柄会丢弃到达的子命令,写入成功不等于已生效,
+    /// 蓝牙连接刚建立后的一段时间手柄会丢弃到达的子命令,写入成功不等于已生效,
     /// 必须靠应答确认——这正是连接时关灯偶发失效的原因。
     /// </summary>
-    internal static bool SendSubcommandWithAck(HidStream stream, HidDevice device, byte subcommandId, params byte[] subcommandArgs)
+    internal static bool SendSubcommandWithAck(HidStream stream, HidDevice device, byte subcommandId, int attempts = 5)
     {
         int inputLength;
         try
@@ -304,9 +304,9 @@ internal static class Program
         stream.ReadTimeout = 250;
         try
         {
-            for (int attempt = 1; attempt <= 5; attempt++)
+            for (int attempt = 1; attempt <= attempts; attempt++)
             {
-                SendSubcommand(stream, device, subcommandId, subcommandArgs);
+                SendSubcommand(stream, device, subcommandId);
                 long deadline = Environment.TickCount64 + 1000;
                 while (Environment.TickCount64 < deadline)
                 {
