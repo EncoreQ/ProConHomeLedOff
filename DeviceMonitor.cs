@@ -22,10 +22,21 @@ internal sealed class DeviceMonitor
     readonly Action<DeviceMonitor> _onExit;
     readonly Dictionary<byte, InputSnapshot> _lastSnapshots = new();
 
-    // 关灯成功且无需空闲监控时置位:保留注册条目,避免兜底重扫时重复发送
-    bool _keepRegistered;
+    // 托盘 UI 的操作请求:置标志位,由监控线程在自己的循环里执行,避免跨线程操作 HID 流
+    volatile bool _disconnectRequested;
+    volatile bool _resendLedRequested;
 
     public string DevicePath => _device.DevicePath;
+
+    /// <summary>灯环关闭命令是否已收到手柄 ACK(托盘状态显示用)</summary>
+    public bool LedAcked { get; private set; }
+
+    /// <summary>最后一次检测到操作的时间(托盘显示剩余时间用)</summary>
+    public DateTime LastActivityUtc { get; private set; } = DateTime.UtcNow;
+
+    public void RequestDisconnect() => _disconnectRequested = true;
+
+    public void RequestLedOff() => _resendLedRequested = true;
 
     public DeviceMonitor(HidDevice device, TimeSpan idleTimeout, Action<DeviceMonitor> onExit)
     {
@@ -45,17 +56,12 @@ internal sealed class DeviceMonitor
                 return; // 打开失败,注销自己,由兜底重扫稍后重试
 
             Thread.Sleep(500); // 蓝牙刚建立连接时手柄会丢弃早到的子命令,稍等再进入确认式发送
-            bool acked = Program.SendSubcommandWithAck(stream, _device, Program.SubcmdHomeLight); // 参数全 0 = 熄灭
-            Console.WriteLine(acked
+            LedAcked = Program.SendSubcommandWithAck(stream, _device, Program.SubcmdHomeLight); // 参数全 0 = 熄灭
+            Console.WriteLine(LedAcked
                 ? $"[{DateTime.Now:HH:mm:ss}] 已关闭 HOME 灯环(手柄已确认): {_device.DevicePath}"
                 : $"[{DateTime.Now:HH:mm:ss}] HOME 灯环命令未收到手柄确认,可能未生效: {_device.DevicePath}");
 
-            if (_idleTimeout <= TimeSpan.Zero)
-            {
-                _keepRegistered = true;
-                return; // 不做空闲监控,设备拔出时由 Rescan 清理注册条目
-            }
-
+            // 即使禁用了空闲断开,读循环也保持运行:托盘状态显示和手动断开依赖它
             MonitorIdle(stream);
         }
         catch (Exception ex)
@@ -65,14 +71,14 @@ internal sealed class DeviceMonitor
         }
         finally
         {
-            if (!_keepRegistered)
-                _onExit(this);
+            _onExit(this);
         }
     }
 
     void MonitorIdle(HidStream stream)
     {
-        stream.ReadTimeout = 5000;
+        // 2 秒超时兼顾两件事:空闲期无报告时仍能及时响应托盘的操作请求,且不空转太勤
+        stream.ReadTimeout = 2000;
         int bufferSize;
         try
         {
@@ -83,7 +89,7 @@ internal sealed class DeviceMonitor
             bufferSize = 64;
         }
         var buffer = new byte[bufferSize];
-        var lastActivity = DateTime.UtcNow;
+        LastActivityUtc = DateTime.UtcNow;
 
         Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 空闲监控已启动(阈值 {_idleTimeout.TotalMinutes:0} 分钟): {_device.DevicePath}");
 
@@ -93,20 +99,40 @@ internal sealed class DeviceMonitor
             {
                 int count = stream.Read(buffer);
                 if (count > 0 && IsActivity(buffer, count))
-                    lastActivity = DateTime.UtcNow;
+                    LastActivityUtc = DateTime.UtcNow;
             }
             catch (TimeoutException)
             {
                 // 周期内无报告,正常:简单 HID 模式下手柄只在状态变化时才推送
             }
 
-            if (DateTime.UtcNow - lastActivity >= _idleTimeout)
+            if (_resendLedRequested)
+            {
+                _resendLedRequested = false;
+                LedAcked = Program.SendSubcommandWithAck(stream, _device, Program.SubcmdHomeLight);
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 重发关灯命令,{(LedAcked ? "手柄已确认" : "未收到确认")}: {_device.DevicePath}");
+            }
+
+            if (_disconnectRequested)
+            {
+                _disconnectRequested = false;
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 按托盘请求断开手柄: {_device.DevicePath}");
+                Program.SendSubcommand(stream, _device, Program.SubcmdSetHciState, 0x00);
+            }
+
+            if (Program.IdleDisconnectPaused)
+            {
+                LastActivityUtc = DateTime.UtcNow; // 暂停期间滑动计时,恢复后重新计满一个窗口
+                continue;
+            }
+
+            if (_idleTimeout > TimeSpan.Zero && DateTime.UtcNow - LastActivityUtc >= _idleTimeout)
             {
                 Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 无操作超过 {_idleTimeout.TotalMinutes:0} 分钟,发送断开命令: {_device.DevicePath}");
                 Program.SendSubcommand(stream, _device, Program.SubcmdSetHciState, 0x00); // 0x00 = 断开并休眠
                 // 蓝牙下手柄随即断开,下次 Read 抛异常、走外层收尾;
                 // 不响应该命令的场景(如 USB)重置计时,避免每个循环重发
-                lastActivity = DateTime.UtcNow;
+                LastActivityUtc = DateTime.UtcNow;
             }
         }
     }

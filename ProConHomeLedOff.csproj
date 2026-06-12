@@ -4,6 +4,8 @@
     <!-- WinExe:开机自启时不弹控制台窗口;从终端运行时靠 AttachConsole 接回输出 -->
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
+    <!-- 仅用其 NotifyIcon 做托盘,不开任何窗体;运行时自带,零新增 NuGet 依赖 -->
+    <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>ProConHomeLedOff</AssemblyName>

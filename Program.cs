@@ -39,6 +39,18 @@ internal static class Program
 
     static TimeSpan _idleTimeout = TimeSpan.FromMinutes(30);
 
+    /// <summary>托盘菜单"暂停空闲断开"的全局开关,各监控线程每个循环读取</summary>
+    internal static volatile bool IdleDisconnectPaused;
+
+    internal static TimeSpan IdleTimeout => _idleTimeout;
+
+    /// <summary>给托盘 UI 的监控器快照</summary>
+    internal static List<DeviceMonitor> SnapshotMonitors()
+    {
+        lock (_gate)
+            return _monitors.Values.ToList();
+    }
+
     [DllImport("kernel32.dll")]
     static extern bool AttachConsole(int processId);
 
@@ -116,8 +128,13 @@ internal static class Program
         Rescan();
         DeviceList.Local.Changed += (_, _) => QueueRescan();
         // 兜底轮询:系统休眠恢复、监控器异常退出等场景下 Changed 事件可能缺失
-        using var fallbackTimer = new Timer(_ => Rescan(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
-        new ManualResetEvent(false).WaitOne(); // 常驻
+        using var fallbackTimer = new System.Threading.Timer(
+            _ => Rescan(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+
+        // 托盘图标 + 消息泵常驻,退出菜单触发 ExitThread 后 Run 返回
+        Application.EnableVisualStyles();
+        using var tray = new TrayAppContext();
+        Application.Run(tray);
         return 0;
     }
 
@@ -313,7 +330,13 @@ internal static class Program
         return false;
     }
 
-    static int InstallStartup()
+    internal static bool IsStartupInstalled()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath);
+        return key?.GetValue(RunValueName) is not null;
+    }
+
+    internal static int InstallStartup()
     {
         var exePath = Environment.ProcessPath;
         if (exePath is null)
@@ -328,7 +351,7 @@ internal static class Program
         return 0;
     }
 
-    static int UninstallStartup()
+    internal static int UninstallStartup()
     {
         using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true);
         if (key?.GetValue(RunValueName) is null)
